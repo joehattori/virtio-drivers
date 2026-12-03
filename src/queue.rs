@@ -375,6 +375,8 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
                     .store(avail_ring_flags, Ordering::Release)
             }
         }
+        // Ensure the `used_event` or `avail.flags` store is visible before reading `used.idx`.
+        fence(Ordering::SeqCst);
     }
 
     /// Returns whether the driver should notify the device after adding a new buffer to the
@@ -587,6 +589,8 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
                     .used_event
                     .store(self.last_used_idx, Ordering::Release);
             }
+            // Ensure the `used_event` store is visible before reading `used.idx`.
+            fence(Ordering::SeqCst);
         }
 
         Ok(len)
