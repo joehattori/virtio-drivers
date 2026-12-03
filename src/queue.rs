@@ -62,6 +62,8 @@ pub struct VirtQueue<H: Hal, const SIZE: usize> {
     /// Our trusted copy of `avail.idx`.
     avail_idx: u16,
     last_used_idx: u16,
+    /// Whether used-buffer notifications from the device are currently enabled.
+    used_notify_enabled: bool,
     /// Whether the `VIRTIO_F_EVENT_IDX` feature has been negotiated.
     event_idx: bool,
     /// Whether the `VIRTIO_F_ACCESS_PLATFORM` feature has been negotiated.
@@ -143,6 +145,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             desc_shadow,
             avail_idx: 0,
             last_used_idx: 0,
+            used_notify_enabled: true,
             event_idx,
             access_platform,
             #[cfg(feature = "alloc")]
@@ -345,8 +348,25 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
     ///
     /// See Virtio v1.1 2.6.7 Used Buffer Notification Suppression
     pub fn set_dev_notify(&mut self, enable: bool) {
-        let avail_ring_flags = if enable { 0x0000 } else { 0x0001 };
-        if !self.event_idx {
+        self.used_notify_enabled = enable;
+        if self.event_idx {
+            // Per Virtio v1.1 2.6.7.1, when `VIRTIO_F_EVENT_IDX` is negotiated the driver MUST
+            // keep `avail.flags == 0` and adjust `used_event` instead (`last_used_idx` to arm on
+            // the next completion, or `last_used_idx - 1` to suppress for a full 2^16 cycle).
+            let target_event = if enable {
+                self.last_used_idx
+            } else {
+                self.last_used_idx.wrapping_sub(1)
+            };
+            // SAFETY: `self.avail` points to a valid, aligned, initialised, dereferenceable, readable
+            // instance of `AvailRing`.
+            unsafe {
+                (*self.avail.as_ptr())
+                    .used_event
+                    .store(target_event, Ordering::Release);
+            }
+        } else {
+            let avail_ring_flags = if enable { 0x0000 } else { 0x0001 };
             // SAFETY: `self.avail` points to a valid, aligned, initialised, dereferenceable, readable
             // instance of `AvailRing`.
             unsafe {
@@ -559,7 +579,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         }
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
 
-        if self.event_idx {
+        if self.event_idx && self.used_notify_enabled {
             // SAFETY: `self.avail` points to a valid, aligned, initialised, dereferenceable,
             // readable instance of `AvailRing`.
             unsafe {
@@ -1320,5 +1340,52 @@ mod tests {
 
         // Check that the transport should be notified again now.
         assert_eq!(queue.should_notify(), true);
+    }
+
+    /// Tests that `set_dev_notify` uses `used_event` rather than `avail.flags` under
+    /// `VIRTIO_F_EVENT_IDX`, and that `pop_used` keeps `used_event` while notifications are
+    /// suppressed.
+    #[test]
+    fn set_dev_notify_event_idx() {
+        let state = Arc::new(Mutex::new(State::new(vec![QueueStatus::default()], ())));
+        let mut transport = FakeTransport {
+            device_type: DeviceType::Block,
+            max_queue_size: 4,
+            device_features: Feature::RING_EVENT_IDX.bits(),
+            state,
+        };
+        let mut queue =
+            VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, true, false).unwrap();
+
+        let req0 = [1u8];
+        let req1 = [2u8];
+        // SAFETY: `req0` remains valid and unaliased until `pop_used` completes below.
+        let tok0 = unsafe { queue.add(&[&req0], &mut []) }.unwrap();
+        // SAFETY: `req1` remains valid and unaliased until `pop_used` completes below.
+        let tok1 = unsafe { queue.add(&[&req1], &mut []) }.unwrap();
+
+        queue.set_dev_notify(false);
+        // SAFETY: The various parts of the queue are properly aligned, dereferenceable and
+        // initialised, and nothing else is accessing them at the same time. `req0` and `req1` are
+        // the same buffers as were passed to `add` above.
+        unsafe {
+            let avail = queue.avail.as_ptr();
+            let used = queue.used.as_ptr();
+            assert_eq!((*avail).flags.load(Ordering::Acquire), 0);
+            assert_eq!((*avail).used_event.load(Ordering::Acquire), u16::MAX);
+
+            (*used).ring[0].id = u32::from(tok0);
+            (*used).ring[1].id = u32::from(tok1);
+            (*used).idx.store(2, Ordering::Release);
+            assert_eq!(queue.pop_used(tok0, &[&req0], &mut []), Ok(0));
+            assert_eq!((*avail).used_event.load(Ordering::Acquire), u16::MAX);
+
+            queue.set_dev_notify(true);
+            assert_eq!((*avail).flags.load(Ordering::Acquire), 0);
+            assert_eq!((*avail).used_event.load(Ordering::Acquire), 1);
+
+            assert_eq!(queue.pop_used(tok1, &[&req1], &mut []), Ok(0));
+            assert_eq!((*avail).used_event.load(Ordering::Acquire), 2);
+        }
     }
 }
