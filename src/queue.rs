@@ -285,21 +285,26 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         // Need to store pointer to indirect_list too, because direct_desc.set_buf will only store
         // the physical DMA address which might be different.
         assert!(self.indirect_lists[usize::from(head)].is_none());
-        self.indirect_lists[usize::from(head)] = Some(indirect_list.as_mut().into());
+        let indirect_list = NonNull::new(Box::into_raw(indirect_list)).unwrap();
+        self.indirect_lists[usize::from(head)] = Some(indirect_list);
 
-        // Write a descriptor pointing to indirect descriptor list. We use Box::leak to prevent the
-        // indirect list from being freed when this function returns; recycle_descriptors is instead
-        // responsible for freeing the memory after the buffer chain is popped.
+        // Write a descriptor pointing to indirect descriptor list. We use Box::into_raw to prevent
+        // the indirect list from being freed when this function returns; recycle_descriptors is
+        // instead responsible for freeing the memory after the buffer chain is popped.
         let direct_desc = &mut self.desc_shadow[usize::from(head)];
         self.free_head = direct_desc.next;
 
-        // SAFETY: Using `Box::leak` on `indirect_list` guarantees it won't be deallocated
-        // when this function returns. The allocation isn't freed until
+        let raw_bytes = NonNull::slice_from_raw_parts(
+            indirect_list.cast::<u8>(),
+            indirect_list.len() * size_of::<Descriptor>(),
+        );
+        // SAFETY: `raw_bytes` points to the `Box::into_raw` allocation, which won't be
+        // deallocated when this function returns. The allocation isn't freed until
         // `recycle_descriptors` is called, at which point the allocation is no longer being
         // used.
         unsafe {
             direct_desc.set_buf::<H>(
-                Box::leak(indirect_list).as_bytes().into(),
+                raw_bytes,
                 BufferDirection::DriverToDevice,
                 DescFlags::INDIRECT,
                 self.access_platform,
@@ -444,26 +449,31 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             {
                 // Find the indirect descriptor list, unshare it and move its descriptor to the free
                 // list.
-                let indirect_list = self.indirect_lists[usize::from(head)].take().unwrap();
-                // SAFETY: We allocated the indirect list in `add_indirect`, and the device has
-                // finished accessing it by this point.
-                let mut indirect_list = unsafe { Box::from_raw(indirect_list.as_ptr()) };
+                let indirect_list_ptr = self.indirect_lists[usize::from(head)].take().unwrap();
                 let paddr = head_desc.addr;
                 head_desc.unset_buf();
                 self.num_used -= 1;
                 head_desc.next = original_free_head;
 
+                let raw_bytes = NonNull::slice_from_raw_parts(
+                    indirect_list_ptr.cast::<u8>(),
+                    indirect_list_ptr.len() * size_of::<Descriptor>(),
+                );
                 // SAFETY: `paddr` comes from a previous call `H::share` (inside
                 // `Descriptor::set_buf`, which was called from `add_direct` or `add_indirect`).
-                // `indirect_list` is owned by this function and is not accessed from any other threads.
+                // `raw_bytes` matches the `Box::into_raw` allocation and is not accessed from any
+                // other threads.
                 unsafe {
                     H::unshare(
                         paddr,
-                        indirect_list.as_mut_bytes().into(),
+                        raw_bytes,
                         BufferDirection::DriverToDevice,
                         self.access_platform,
                     );
                 }
+                // SAFETY: We allocated the indirect list in `add_indirect` via `Box::into_raw`, it
+                // has now been unshared, and the device has finished accessing it by this point.
+                let indirect_list = unsafe { Box::from_raw(indirect_list_ptr.as_ptr()) };
 
                 // Unshare the buffers in the indirect descriptor list, and free it.
                 assert_eq!(indirect_list.len(), inputs.len() + outputs.len());
